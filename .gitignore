@@ -1,0 +1,6 @@
+# Journal da exportação (62 MB, duplica dados do índice)
+pseudocode/decompile-journal.jsonl
+
+# Artefactos locais
+*.tmp
+Thumbs.db
