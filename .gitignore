@@ -1,0 +1,19 @@
+# --- build ---
+/target
+
+# --- segredos e artefatos de teste ---
+test-*.toml
+/test-result.txt
+*.err
+*.log
+
+# --- pacote de análise (preservado na branch analise-ghidra) ---
+/pseudocode/
+/installer/
+KADOMA-VPN.iss
+LICENSE-ANALISE.txt
+RELATORIO.md
+
+# --- binários e símbolos ---
+*.pdb
+*.exe

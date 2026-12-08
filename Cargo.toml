@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = ["crates/kadoma-core", "crates/kadoma-gui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+base64 = "0.22"
+boringtun = "0.7.1"
+dirs = "6"
+eframe = "0.38"
+egui = "0.38"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+socket2 = "0.6"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tun = "0.8.16"
+
+[profile.release]
+lto = "thin"
+strip = true
