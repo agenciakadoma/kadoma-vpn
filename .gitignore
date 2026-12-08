@@ -4,3 +4,6 @@ pseudocode/decompile-journal.jsonl
 # Artefactos locais
 *.tmp
 Thumbs.db
+
+# Binário do instalador (gerável com ISCC.exe KADOMA-VPN.iss)
+installer/*.exe
