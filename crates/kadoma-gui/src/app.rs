@@ -400,7 +400,7 @@ impl KadomaApp {
                         ui.label("IP virtual");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.add_ip)
-                                .hint_text("ex.: 10.99.0.2"),
+                                .hint_text("IP do outro nó na rede virtual (ex.: 10.99.0.2)"),
                         );
                         ui.end_row();
                     });
@@ -453,6 +453,13 @@ impl KadomaApp {
         }
         if ip == self.cfg.virtual_ip {
             self.add_error = Some("Este IP virtual é o seu.".into());
+            return;
+        }
+        if ip.octets()[..3] != self.cfg.virtual_ip.octets()[..3] {
+            self.add_error = Some(format!(
+                "Atenção: {ip} está fora da sub-rede da rede virtual (seu IP: {}).",
+                self.cfg.virtual_ip
+            ));
             return;
         }
 
