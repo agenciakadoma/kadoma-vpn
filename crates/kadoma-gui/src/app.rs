@@ -324,6 +324,18 @@ impl KadomaApp {
                 .on_hover_text("Selecione o texto para copiar.");
                 ui.end_row();
             });
+
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            if ui.button("Remover peer").clicked() {
+                self.remove_selected_peer(peer.virtual_ip);
+            }
+            ui.label(
+                egui::RichText::new("remove o cadastro e a sessão do peer")
+                    .weak()
+                    .size(11.0),
+            );
+        });
     }
 
     fn log_panel(&mut self, ui: &mut egui::Ui) {
@@ -489,6 +501,21 @@ impl KadomaApp {
         self.add_endpoint.clear();
         self.add_ip.clear();
         self.add_error = None;
+    }
+
+    /// Remove o peer selecionado do engine em execução e do config.
+    fn remove_selected_peer(&mut self, ip: Ipv4Addr) {
+        self.cfg.manual_peers.retain(|p| p.virtual_ip != ip);
+        if let Err(e) = self.cfg.save() {
+            self.log.push(format!("[ERRO] falha ao salvar config: {e:#}"));
+            return;
+        }
+        if let Some(handle) = &self.engine {
+            handle.remove_peer(ip);
+        }
+        if self.selected == Some(ip) {
+            self.selected = None;
+        }
     }
 }
 

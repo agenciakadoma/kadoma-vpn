@@ -177,6 +177,18 @@ impl EngineHandle {
         );
         Ok(state)
     }
+
+    /// Remove um peer em tempo de execução. Retorna `true` se existia.
+    pub fn remove_peer(&self, virtual_ip: Ipv4Addr) -> bool {
+        let removed = wlock(&self.peers).remove(&virtual_ip);
+        if let Some(p) = &removed {
+            log_line(
+                &self.log,
+                format!("peer removido: {} ({virtual_ip})", p.name),
+            );
+        }
+        removed.is_some()
+    }
 }
 
 impl EngineHandle {
