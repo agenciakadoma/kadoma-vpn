@@ -47,6 +47,22 @@ pub struct NodeConfig {
     pub adapter_name: String,
     #[serde(default)]
     pub manual_peers: Vec<ManualPeer>,
+    /// Nome da rede (estilo Radmin): junto com a senha identifica a rede.
+    #[serde(default)]
+    pub network_name: String,
+    /// Senha da rede: deriva a chave de pré-compartilhamento (PSK) do túnel
+    /// e o `network_id` usado no servidor de rendezvous.
+    #[serde(default)]
+    pub network_password: String,
+    /// Endereço do servidor de rendezvous (`ip:porta`). Vazio = sem servidor
+    /// (apenas descoberta na rede local).
+    #[serde(default = "default_rendezvous_server")]
+    pub rendezvous_server: String,
+}
+
+/// Servidor de rendezvous padrão.
+pub fn default_rendezvous_server() -> String {
+    "187.33.241.246:51831".to_string()
 }
 
 /// Nome padrão do adaptador virtual.
@@ -98,6 +114,9 @@ impl NodeConfig {
             discovery_port: DEFAULT_DISCOVERY_PORT,
             adapter_name: default_adapter_name(),
             manual_peers: Vec::new(),
+            network_name: String::new(),
+            network_password: String::new(),
+            rendezvous_server: default_rendezvous_server(),
         }
     }
 

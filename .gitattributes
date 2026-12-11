@@ -1,0 +1,6 @@
+# Scripts de shell/Linux precisam de LF (CRLF quebra no servidor).
+*.sh   text eol=lf
+*.service text eol=lf
+
+# PowerShell aceita ambos, mas mantém CRLF no Windows.
+*.ps1  text eol=crlf

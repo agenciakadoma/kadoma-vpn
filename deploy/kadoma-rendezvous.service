@@ -1,0 +1,26 @@
+[Unit]
+Description=KADOMA VPN - servico de rendezvous
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kadoma
+Group=kadoma
+ExecStart=/usr/local/bin/kadoma-rendezvous 51831
+Environment=RENDEZVOUS_DB=/var/lib/kadoma-rendezvous/state.json
+Environment=RUST_LOG=info
+Restart=always
+RestartSec=3
+
+# Segurança
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/kadoma-rendezvous
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target

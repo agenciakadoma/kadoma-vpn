@@ -1,4 +1,9 @@
 //! Interface gráfica da KADOMA VPN (eframe/egui).
+//!
+//! Fluxo estilo Radmin: ao abrir, o usuário informa **nome da rede** e
+//! **senha** e liga com o botão ON/OFF. Com a rede ligada aparecem os
+//! painéis de peers, detalhes e registro; desconectar volta à tela de
+//! conexão (o engine permanece vivo — ver `EngineHandle::set_online`).
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -14,6 +19,7 @@ const OK: egui::Color32 = egui::Color32::from_rgb(0x3f, 0xb9, 0x50);
 const WARN: egui::Color32 = egui::Color32::from_rgb(0xd2, 0x99, 0x22);
 const ERR: egui::Color32 = egui::Color32::from_rgb(0xf8, 0x51, 0x49);
 const MUTED: egui::Color32 = egui::Color32::from_rgb(0x8b, 0x94, 0x9e);
+const FIELD_BG: egui::Color32 = egui::Color32::from_rgb(0x16, 0x1b, 0x22);
 
 /// Estado de conexão de um peer (para o indicador visual).
 enum Status {
@@ -46,6 +52,11 @@ pub struct KadomaApp {
     log_cursor: usize,
     selected: Option<Ipv4Addr>,
     start_error: Option<String>,
+    // Tela de conexão (estilo Radmin).
+    net_name: String,
+    net_pass: String,
+    connect_error: Option<String>,
+    show_advanced: bool,
     // Diálogo de adicionar peer.
     show_add: bool,
     add_name: String,
@@ -63,6 +74,8 @@ impl KadomaApp {
         visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(0x21, 0x26, 0x2d);
         cc.egui_ctx.set_visuals(visuals);
 
+        let net_name = cfg.network_name.clone();
+        let net_pass = cfg.network_password.clone();
         let mut app = Self {
             cfg,
             engine: None,
@@ -71,6 +84,10 @@ impl KadomaApp {
             log_cursor: 0,
             selected: None,
             start_error: None,
+            net_name,
+            net_pass,
+            connect_error: None,
+            show_advanced: false,
             show_add: false,
             add_name: String::new(),
             add_key: String::new(),
@@ -91,14 +108,6 @@ impl KadomaApp {
             Err(e) => {
                 self.start_error = Some(format!("{e:#}"));
             }
-        }
-    }
-
-    fn stop_engine(&mut self) {
-        if let Some(h) = self.engine.take() {
-            h.stop();
-            self.peers.clear();
-            self.log_cursor = 0;
         }
     }
 
@@ -124,6 +133,48 @@ impl KadomaApp {
         }
     }
 
+    fn is_online(&self) -> bool {
+        self.engine.as_ref().is_some_and(|h| h.is_online())
+    }
+
+    /// Valida os campos e liga a rede (nome + senha -> network_id + PSK).
+    fn connect(&mut self) {
+        let name = self.net_name.trim().to_string();
+        let pass = self.net_pass.clone();
+        if name.is_empty() {
+            self.connect_error = Some("Informe o nome da rede.".into());
+            return;
+        }
+        if pass.is_empty() {
+            self.connect_error = Some("Informe a senha da rede.".into());
+            return;
+        }
+        let Some(handle) = self.engine.as_ref() else {
+            self.connect_error = Some(
+                self.start_error
+                    .clone()
+                    .unwrap_or_else(|| "engine parado — reinicie o programa".into()),
+            );
+            return;
+        };
+
+        // Persiste (vale para as próximas execuções) e liga.
+        self.cfg.network_name = name.clone();
+        self.cfg.network_password = pass.clone();
+        if let Err(e) = self.cfg.save() {
+            self.connect_error = Some(format!("falha ao salvar config: {e:#}"));
+            return;
+        }
+        handle.set_network(&name, &pass);
+        self.connect_error = None;
+    }
+
+    fn disconnect(&mut self) {
+        if let Some(h) = &self.engine {
+            h.set_online(false);
+        }
+    }
+
     // ------------------------------------------------------------------ UI
 
     fn header(&mut self, ui: &mut egui::Ui) {
@@ -133,22 +184,31 @@ impl KadomaApp {
             ui.separator();
 
             let running = self.engine.is_some();
-            let (label, color) = if running {
-                ("●  CONECTADO", OK)
-            } else if self.start_error.is_some() {
+            let online = self.is_online();
+            let (label, color) = if !running {
                 ("●  ERRO", ERR)
+            } else if online {
+                ("●  CONECTADO", OK)
             } else {
-                ("●  PARADO", MUTED)
+                ("●  DESCONECTADO", MUTED)
             };
             ui.colored_label(color, egui::RichText::new(label).strong());
 
+            if online {
+                if let Some(h) = &self.engine {
+                    let st = h.rendezvous_status();
+                    if !st.is_empty() {
+                        ui.label(egui::RichText::new(st).weak().small())
+                            .on_hover_text("Serviço de rendezvous (atribuição de IP e encontro entre redes).");
+                    }
+                }
+            }
+
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(err) = &self.start_error {
-                    ui.colored_label(
-                        ERR,
-                        egui::RichText::new(format!("⚠ {err}")).weak(),
-                    )
-                    .on_hover_text("Execute o programa como administrador para criar o adaptador virtual.");
+                if running && !self.is_online() {
+                    if let Some(err) = &self.connect_error {
+                        ui.colored_label(WARN, egui::RichText::new(format!("⚠ {err}")).weak().small());
+                    }
                 }
                 if running {
                     let info = &self.engine.as_ref().unwrap().info;
@@ -162,6 +222,21 @@ impl KadomaApp {
                 }
             });
         });
+
+        // Erro do engine em linha própria (o texto é longo e invadiria a marca).
+        if let Some(err) = &self.start_error {
+            ui.horizontal(|ui| {
+                ui.colored_label(ERR, egui::RichText::new("⚠").strong());
+                let short = if err.chars().count() > 96 {
+                    let t: String = err.chars().take(96).collect();
+                    format!("{t}…")
+                } else {
+                    err.clone()
+                };
+                ui.colored_label(ERR, egui::RichText::new(short).weak().small())
+                    .on_hover_text(format!("{err}\n\nExecute o programa como administrador para criar o adaptador virtual."));
+            });
+        }
         ui.add_space(8.0);
     }
 
@@ -169,27 +244,48 @@ impl KadomaApp {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let running = self.engine.is_some();
-            let text = if running { "■  Parar" } else { "▶  Iniciar" };
-            let color = if running { ERR } else { OK };
-            if ui
-                .add(egui::Button::new(egui::RichText::new(text).strong()).fill(color))
+            let online = self.is_online();
+
+            // Botão ON/OFF principal (só faz sentido com o engine vivo).
+            if running {
+                let (text, color) = if online {
+                    ("■  DESCONECTAR", ERR)
+                } else {
+                    ("▶  CONECTAR", OK)
+                };
+                if ui
+                    .add(egui::Button::new(egui::RichText::new(text).strong()).fill(color))
+                    .clicked()
+                {
+                    if online {
+                        self.disconnect();
+                    } else {
+                        self.connect();
+                    }
+                }
+            } else if ui
+                .add(egui::Button::new(egui::RichText::new("▶  Iniciar").strong()).fill(OK))
                 .clicked()
             {
-                if running {
-                    self.stop_engine();
-                } else {
-                    self.start_engine();
-                }
+                self.start_engine();
             }
 
+            if ui.button("Avançado…").clicked() {
+                self.show_advanced = !self.show_advanced;
+            }
             if ui.button("＋  Adicionar peer").clicked() {
                 self.show_add = true;
                 self.add_error = None;
             }
 
             ui.separator();
-            ui.label(egui::RichText::new(format!("chave: {}", self.cfg.public_key)).weak().monospace())
-                .on_hover_text("Chave pública deste nó (compartilhe com os outros peers).");
+            ui.label(
+                egui::RichText::new(format!("chave: {}", self.cfg.public_key))
+                    .weak()
+                    .monospace()
+                    .size(11.0),
+            )
+            .on_hover_text("Chave pública deste nó (só é necessária para peer manual).");
             ui.separator();
             ui.label(
                 egui::RichText::new(format!("config: {}", config_path_display()))
@@ -198,6 +294,151 @@ impl KadomaApp {
             );
         });
         ui.add_space(6.0);
+    }
+
+    /// Tela de conexão: nome da rede + senha + botão ligar (estilo Radmin).
+    fn connect_screen(&mut self, ui: &mut egui::Ui) {
+        ui.vertical_centered(|ui| {
+            ui.add_space(48.0);
+            ui.label(
+                egui::RichText::new("Conectar a uma rede")
+                    .size(22.0)
+                    .strong()
+                    .color(egui::Color32::WHITE),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new("Informe o nome e a senha da rede. Quem usar os mesmos\ndados entra na mesma rede virtual.")
+                    .weak()
+                    .text_style(egui::TextStyle::Small),
+            );
+            ui.add_space(24.0);
+
+            // Campos centralizados com largura fixa.
+            let w = 320.0;
+            ui.vertical_centered(|ui| {
+                ui.set_min_width(w);
+                ui.label(egui::RichText::new("Nome da rede").weak().small());
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.net_name)
+                        .desired_width(w)
+                        .margin(egui::vec2(8.0, 7.0)),
+                );
+                ui.add_space(10.0);
+
+                ui.label(egui::RichText::new("Senha").weak().small());
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.net_pass)
+                        .desired_width(w)
+                        .password(true)
+                        .margin(egui::vec2(8.0, 7.0))
+                        .hint_text("a mesma senha em todos os computadores"),
+                );
+            });
+
+            ui.add_space(18.0);
+            let running = self.engine.is_some();
+            let ready = running && !self.net_name.trim().is_empty() && !self.net_pass.is_empty();
+            let (btn_text, btn_fill) = if !running {
+                ("▶  TENTAR DE NOVAMENTE", WARN)
+            } else if ready {
+                ("▶  LIGAR", OK)
+            } else {
+                ("▶  LIGAR", MUTED)
+            };
+            let btn = egui::Button::new(egui::RichText::new(btn_text).strong().size(15.0))
+                .fill(btn_fill)
+                .min_size(egui::vec2(220.0, 40.0));
+            if ui.add(btn).clicked() {
+                if running {
+                    if ready {
+                        self.connect();
+                    }
+                } else {
+                    self.start_engine();
+                }
+            }
+
+            if let Some(err) = &self.connect_error {
+                ui.add_space(10.0);
+                ui.colored_label(ERR, err);
+            }
+            if let Some(err) = &self.start_error {
+                ui.add_space(10.0);
+                ui.colored_label(ERR, format!("⚠ {err}"));
+            }
+
+            if let Some(h) = &self.engine {
+                let st = h.rendezvous_status();
+                if !st.is_empty() {
+                    ui.add_space(14.0);
+                    ui.label(egui::RichText::new(st).weak().small());
+                }
+            }
+        });
+    }
+
+    /// Painel "Avançado": configuração do nó e do serviço.
+    fn advanced_panel(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new("AVANÇADO").strong().weak());
+        ui.add_space(6.0);
+        egui::Grid::new("adv_grid")
+            .num_columns(2)
+            .spacing([12.0, 5.0])
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new("nome do nó").weak());
+                ui.label(&self.cfg.name);
+                ui.end_row();
+
+                ui.label(egui::RichText::new("IP virtual local").weak());
+                ui.monospace(self.cfg.virtual_ip.to_string());
+                ui.end_row();
+
+                ui.label(egui::RichText::new("porta UDP").weak());
+                ui.monospace(self.cfg.listen_port.to_string());
+                ui.end_row();
+
+                ui.label(egui::RichText::new("descoberta").weak());
+                ui.monospace(self.cfg.discovery_port.to_string());
+                ui.end_row();
+
+                ui.label(egui::RichText::new("rendezvous").weak());
+                ui.monospace(self.cfg.rendezvous_server.clone())
+                    .on_hover_text("Servidor que atribui IP virtual e apresenta os peers entre redes diferentes.");
+                ui.end_row();
+
+                ui.label(egui::RichText::new("rede").weak());
+                ui.label(if self.cfg.network_name.is_empty() {
+                    "—".to_string()
+                } else {
+                    self.cfg.network_name.clone()
+                });
+                ui.end_row();
+
+                ui.label(egui::RichText::new("chave pública").weak());
+                ui.label(
+                    egui::RichText::new(&self.cfg.public_key)
+                        .monospace()
+                        .size(11.0),
+                )
+                .on_hover_text("Selecione o texto para copiar.");
+                ui.end_row();
+            });
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.button("Salvar nome do nó").clicked() {
+                let _ = self.cfg.save();
+            }
+            ui.label(
+                egui::RichText::new("alterações no config valem na próxima execução")
+                    .weak()
+                    .size(11.0),
+            );
+        });
+        ui.add_space(8.0);
+        ui.separator();
     }
 
     fn peers_panel(&mut self, ui: &mut egui::Ui) {
@@ -211,12 +452,13 @@ impl KadomaApp {
         ui.add_space(6.0);
 
         if self.peers.is_empty() {
-            ui.label(
-                egui::RichText::new(
-                    "Nenhum peer na rede.\n\nMantenha dois nós em execução na mesma rede local —\na descoberta é automática por broadcast.",
-                )
-                .weak(),
-            );
+            let online = self.is_online();
+            let txt = if online {
+                "Aguardando outros computadores.\n\nCompartilhe o nome e a senha da rede —\nquem conectar com os mesmos dados aparece aqui."
+            } else {
+                "Rede desligada.\n\nInforme o nome e a senha e clique em LIGAR."
+            };
+            ui.label(egui::RichText::new(txt).weak());
         }
 
         let mut to_select: Option<Ipv4Addr> = None;
@@ -245,12 +487,9 @@ impl KadomaApp {
         ui.label(egui::RichText::new("REDE VIRTUAL").strong().weak());
         ui.label(egui::RichText::new(kadoma_core::config::SUBNET).monospace().weak());
         ui.label(
-            egui::RichText::new(format!(
-                "descoberta: UDP {}",
-                self.cfg.discovery_port
-            ))
-            .monospace()
-            .weak(),
+            egui::RichText::new(format!("descoberta: UDP {}", self.cfg.discovery_port))
+                .monospace()
+                .weak(),
         );
     }
 
@@ -309,7 +548,9 @@ impl KadomaApp {
                 ui.monospace(format!(
                     "{:.1}% / {}",
                     peer.loss,
-                    peer.rtt.map(|r| format!("{r} ms")).unwrap_or_else(|| "-".into())
+                    peer.rtt
+                        .map(|r| format!("{r} ms"))
+                        .unwrap_or_else(|| "-".into())
                 ));
                 ui.end_row();
 
@@ -358,9 +599,10 @@ impl KadomaApp {
                 for line in &self.log {
                     let color = if line.contains("AVISO") || line.contains("aviso") {
                         WARN
-                    } else if line.contains("erro") || line.contains("ERRO") || line.contains("falhou") {
+                    } else if line.contains("erro") || line.contains("ERRO") || line.contains("falhou")
+                    {
                         ERR
-                    } else if line.contains("descoberto") || line.contains("conectado") {
+                    } else if line.contains("descoberto") || line.contains("atribuido") {
                         OK
                     } else {
                         ui.visuals().text_color()
@@ -380,7 +622,7 @@ impl KadomaApp {
             .show(ctx, |ui| {
                 ui.label(
                     egui::RichText::new(
-                        "Use quando os dois nós estiverem em redes diferentes (a descoberta automática cobre apenas a rede local).",
+                        "Use apenas se o rendezvous não estiver disponível. Com a rede ligada, os peers são encontrados automaticamente.",
                     )
                     .weak(),
                 );
@@ -524,18 +766,35 @@ impl eframe::App for KadomaApp {
         let ctx = ui.ctx().clone();
         self.poll();
 
+        let online = self.is_online();
+
         // A ordem importa: o primeiro painel é o mais externo; CentralPanel por último.
         egui::Panel::top("header").show(ui, |ui| self.header(ui));
         egui::Panel::bottom("footer").show(ui, |ui| self.footer(ui));
-        egui::Panel::left("peers")
-            .default_size(250.0)
-            .size_range(200.0..=360.0)
-            .show(ui, |ui| self.peers_panel(ui));
-        egui::Panel::right("details")
-            .default_size(320.0)
-            .size_range(260.0..=440.0)
-            .show(ui, |ui| self.details_panel(ui));
-        egui::CentralPanel::default().show(ui, |ui| self.log_panel(ui));
+
+        if online {
+            egui::Panel::left("peers")
+                .default_size(250.0)
+                .size_range(200.0..=360.0)
+                .show(ui, |ui| self.peers_panel(ui));
+            egui::Panel::right("details")
+                .default_size(320.0)
+                .size_range(260.0..=440.0)
+                .show(ui, |ui| {
+                    if self.show_advanced {
+                        self.advanced_panel(ui);
+                        ui.add_space(8.0);
+                        ui.separator();
+                    }
+                    self.details_panel(ui);
+                });
+            egui::CentralPanel::default().show(ui, |ui| self.log_panel(ui));
+        } else {
+            // Tela de conexão (estilo Radmin).
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(FIELD_BG))
+                .show(ui, |ui| self.connect_screen(ui));
+        }
 
         if self.show_add {
             self.add_peer_window(&ctx);

@@ -29,6 +29,12 @@ struct Args {
     adapter: Option<String>,
     /// Peer manual no formato `nome,chave_base64,endpoint,ip_virtual`.
     peer: Option<String>,
+    /// Rede no formato `nome:senha` (liga automaticamente no headless).
+    network: Option<String>,
+    /// Servidor de rendezvous `ip:porta`.
+    rendezvous: Option<String>,
+    /// Desliga a rede no headless (para testar ON/OFF).
+    offline: bool,
 }
 
 fn parse_args() -> Args {
@@ -41,6 +47,9 @@ fn parse_args() -> Args {
         discovery_port: None,
         adapter: None,
         peer: None,
+        network: None,
+        rendezvous: None,
+        offline: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -57,6 +66,9 @@ fn parse_args() -> Args {
             "--discovery-port" => args.discovery_port = it.next().and_then(|v| v.parse().ok()),
             "--adapter" => args.adapter = it.next(),
             "--peer" => args.peer = it.next(),
+            "--network" => args.network = it.next(),
+            "--rendezvous" => args.rendezvous = it.next(),
+            "--offline" => args.offline = true,
             "--help" | "-h" => {
                 println!(
                     "KADOMA VPN {ver}\n\n\
@@ -65,6 +77,9 @@ fn parse_args() -> Args {
                      \x20 --headless            Executa sem interface gráfica\n\
                      \x20 --duration <seg>      Encerra após N segundos (headless)\n\
                      \x20 --config <arquivo>    Usa outro arquivo de configuração\n\
+                     \x20 --network <nome:senha>  Conecta na rede (nome e senha)\n\
+                     \x20 --rendezvous <ip:porta> Servidor de rendezvous\n\
+                     \x20 --offline             Não liga a rede (headless)\n\
                      \x20 --ip <ipv4>           Sobrescreve o IP virtual\n\
                      \x20 --port <udp>          Sobrescreve a porta do túnel\n\
                      \x20 --discovery-port <n>  Sobrescreve a porta de descoberta\n\
@@ -96,6 +111,19 @@ fn load_config(args: &Args) -> Result<NodeConfig> {
     }
     if let Some(a) = &args.adapter {
         cfg.adapter_name = a.clone();
+    }
+    if let Some(r) = &args.rendezvous {
+        cfg.rendezvous_server = r.clone();
+    }
+    if let Some(n) = &args.network {
+        // Formato `nome:senha` (o primeiro ':' separa; a senha pode conter ':').
+        match n.split_once(':') {
+            Some((name, pass)) => {
+                cfg.network_name = name.to_string();
+                cfg.network_password = pass.to_string();
+            }
+            None => bail!("--network invalido: use nome:senha"),
+        }
     }
     if let Some(spec) = &args.peer {
         let parts: Vec<&str> = spec.splitn(4, ',').collect();
@@ -131,7 +159,7 @@ fn main() -> Result<()> {
     let cfg = load_config(&args)?;
 
     if args.headless {
-        return run_headless(cfg, args.duration);
+        return run_headless(cfg, args.duration, args.offline);
     }
 
     // Interface gráfica.
@@ -151,13 +179,23 @@ fn main() -> Result<()> {
 }
 
 /// Modo sem interface: sobe o engine e imprime log/estatísticas no console.
-fn run_headless(cfg: NodeConfig, duration: Option<Duration>) -> Result<()> {
+fn run_headless(cfg: NodeConfig, duration: Option<Duration>, offline: bool) -> Result<()> {
+    let net_name = cfg.network_name.clone();
+    let net_pass = cfg.network_password.clone();
     let handle = engine::start(cfg).context("falha ao iniciar o túnel")?;
     println!(
         "KADOMA VPN (headless) — IP {} | adaptador {} | UDP {}",
         handle.info.virtual_ip, handle.info.tun_name, handle.info.listen_port
     );
     println!("chave publica: {}", handle.info.public_key);
+
+    // Liga a rede, se houver nome+senha (ou mantém desligada com --offline).
+    if !offline && !net_name.trim().is_empty() {
+        handle.set_network(&net_name, &net_pass);
+        println!("rede: {net_name} (ligando…)");
+    } else {
+        println!("rede: desligada");
+    }
 
     let deadline = duration.map(|d| std::time::Instant::now() + d);
     let mut cursor = 0usize;

@@ -19,7 +19,9 @@ use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::config::NodeConfig;
-use crate::engine::{log_line, make_tunn, rlock, wlock, LogSink, PeerState, PeersMap};
+use crate::engine::{
+    log_line, make_tunn, rlock, wlock, EngineShared, LogSink, PeerSource, PeerState, PeersMap,
+};
 
 /// Intervalo entre anúncios de presença.
 pub const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(2);
@@ -59,8 +61,12 @@ pub fn bind_discovery(port: u16) -> Result<UdpSocket> {
 }
 
 /// Loop principal da descoberta: anuncia presença e processa anúncios alheios.
+///
+/// A participação segue a flag ON/OFF (`shared.online`): com a rede desligada
+/// o nó não anuncia nem aceita anúncios novos.
 pub fn run(
     cfg: Arc<NodeConfig>,
+    shared: Arc<EngineShared>,
     peers: PeersMap,
     socket: Arc<UdpSocket>,
     log: LogSink,
@@ -72,14 +78,18 @@ pub fn run(
 
     while !stop.load(Ordering::Relaxed) {
         if last_announce.elapsed() >= ANNOUNCE_INTERVAL {
-            announce(&cfg, &socket);
+            if shared.online.load(Ordering::Relaxed) {
+                announce(&cfg, *rlock(&shared.vip), &socket);
+            }
             last_announce = Instant::now();
         }
 
         match socket.recv_from(&mut buf) {
             Ok((n, src)) => {
                 if let Ok(msg) = serde_json::from_slice::<Announce>(&buf[..n]) {
-                    handle_announce(&cfg, &peers, &log, msg, src, &own_pub);
+                    if shared.online.load(Ordering::Relaxed) {
+                        handle_announce(&cfg, &shared, &peers, &log, msg, src, &own_pub);
+                    }
                 }
             }
             Err(e)
@@ -96,13 +106,13 @@ pub fn run(
 }
 
 /// Envia o anúncio de presença por broadcast (e loopback, para testes locais).
-fn announce(cfg: &NodeConfig, socket: &UdpSocket) {
+fn announce(cfg: &NodeConfig, vip: Ipv4Addr, socket: &UdpSocket) {
     let msg = Announce {
         v: 1,
         name: cfg.name.clone(),
         pub_key: cfg.public_key.clone(),
         port: cfg.listen_port,
-        vip: cfg.virtual_ip.to_string(),
+        vip: vip.to_string(),
     };
     if let Ok(bytes) = serde_json::to_vec(&msg) {
         let _ = socket.send_to(&bytes, ("255.255.255.255", cfg.discovery_port));
@@ -113,6 +123,7 @@ fn announce(cfg: &NodeConfig, socket: &UdpSocket) {
 /// Processa um anúncio recebido: cria, atualiza ou ignora o peer.
 fn handle_announce(
     cfg: &NodeConfig,
+    shared: &EngineShared,
     peers: &PeersMap,
     log: &LogSink,
     msg: Announce,
@@ -128,7 +139,7 @@ fn handle_announce(
     };
 
     // Conflito: alguém anuncia o nosso próprio IP virtual.
-    if vip == cfg.virtual_ip {
+    if vip == *rlock(&shared.vip) {
         log_line(
             log,
             format!(
@@ -208,7 +219,8 @@ fn handle_announce(
             );
         }
         Action::Create => {
-            let tunn = match make_tunn(cfg, &msg.pub_key) {
+            let ident = rlock(&shared.ident).clone();
+            let tunn = match make_tunn(cfg, &ident, &msg.pub_key) {
                 Ok(t) => t,
                 Err(e) => {
                     log_line(log, format!("{}: chave publica invalida: {e:#}", msg.name));
@@ -221,6 +233,7 @@ fn handle_announce(
                 vip,
                 endpoint,
                 tunn,
+                PeerSource::Lan,
             ));
             let mut map = wlock(peers);
             if map.contains_key(&vip) {

@@ -6,6 +6,7 @@ test-*.toml
 /test-result.txt
 *.err
 *.log
+/kadoma-rendezvous.json
 
 # --- pacote de análise (preservado na branch analise-ghidra) ---
 /pseudocode/

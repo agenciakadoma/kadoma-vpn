@@ -11,7 +11,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,7 @@ use tun::Device;
 
 use crate::config::NodeConfig;
 use crate::discovery;
+use crate::rendezvous::{self, NetIdentity, Req as RzReq, Resp as RzResp};
 use crate::tunsetup;
 
 /// Mapa de peers por IP virtual.
@@ -55,6 +56,18 @@ pub fn log_line(log: &LogSink, msg: impl AsRef<str>) {
     g.push_back(msg.to_string());
 }
 
+/// De onde veio o peer — define quem pode removê-lo automaticamente.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PeerSource {
+    /// Cadastrado manualmente pelo usuário (nunca é removido sozinho).
+    Manual,
+    /// Descoberto por broadcast na LAN.
+    Lan,
+    /// Apresentado pelo serviço de rendezvous (removido se ele parar de
+    /// reportá-lo — o serviço já expira membros ociosos após 90 s).
+    Rendezvous,
+}
+
 /// Estado de um peer conhecido.
 pub struct PeerState {
     pub name: String,
@@ -65,6 +78,8 @@ pub struct PeerState {
     /// Sessão WireGuard do par (protegida: usa `&mut` internamente).
     pub tunn: Mutex<Tunn>,
     pub last_seen: Mutex<Instant>,
+    /// Origem do cadastro (ver [`PeerSource`]).
+    pub source: PeerSource,
 }
 
 impl PeerState {
@@ -74,6 +89,7 @@ impl PeerState {
         virtual_ip: Ipv4Addr,
         endpoint: SocketAddr,
         tunn: Tunn,
+        source: PeerSource,
     ) -> Self {
         Self {
             name,
@@ -82,6 +98,7 @@ impl PeerState {
             endpoint: RwLock::new(endpoint),
             tunn: Mutex::new(tunn),
             last_seen: Mutex::new(Instant::now()),
+            source,
         }
     }
 
@@ -130,6 +147,25 @@ pub struct NodeInfo {
     pub tun_name: String,
 }
 
+/// Estado compartilhado entre as threads do engine e a interface.
+///
+/// - `ident` — nome/senha da rede atual (define `network_id` e o PSK);
+/// - `vip` — IP virtual deste nó (pode ser ajustado pelo rendezvous);
+/// - `online` — flag ON/OFF estilo Radmin: quando `false`, as threads param
+///   de anunciar e descartam tráfego, mas permanecem vivas (o `recv` do
+///   adaptador no Windows é bloqueante e não pode ser interrompido pela
+///   API pública da crate `tun`);
+/// - `assigned_net` — `network_id` para o qual o serviço já nos deu IP
+///   (diferente da rede atual = preciso pedir um novo `assign`);
+/// - `rz_status` — texto de estado do rendezvous exibido na interface.
+pub struct EngineShared {
+    pub ident: RwLock<NetIdentity>,
+    pub vip: RwLock<Ipv4Addr>,
+    pub online: AtomicBool,
+    pub assigned_net: RwLock<String>,
+    pub rz_status: RwLock<String>,
+}
+
 /// Manipulador do engine em execução.
 pub struct EngineHandle {
     pub info: NodeInfo,
@@ -137,6 +173,8 @@ pub struct EngineHandle {
     pub log: LogSink,
     pub started: Instant,
     cfg: Arc<NodeConfig>,
+    shared: Arc<EngineShared>,
+    udp: Arc<UdpSocket>,
     stop: Arc<AtomicBool>,
 }
 
@@ -162,13 +200,17 @@ impl EngineHandle {
                 return Ok(Arc::clone(existing));
             }
         }
-        let tunn = make_tunn(&self.cfg, &public_key)?;
+        let tunn = {
+            let ident = rlock(&self.shared.ident);
+            make_tunn(&self.cfg, &ident, &public_key)?
+        };
         let state = Arc::new(PeerState::new(
             name.clone(),
             public_key,
             virtual_ip,
             endpoint,
             tunn,
+            PeerSource::Manual,
         ));
         wlock(&self.peers).insert(virtual_ip, Arc::clone(&state));
         log_line(
@@ -208,6 +250,81 @@ impl EngineHandle {
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
     }
+
+    /// Liga/desliga a participação na rede (botão ON/OFF estilo Radmin).
+    ///
+    /// `false` envia `leave` ao rendezvous e para os anúncios; as threads de
+    /// I/O permanecem vivas (o `recv` do adaptador Windows não é
+    /// interrompível via API pública), apenas descartando tráfego.
+    pub fn set_online(&self, online: bool) {
+        let was = self.shared.online.swap(online, Ordering::Relaxed);
+        if was == online {
+            return;
+        }
+        if online {
+            log_line(&self.log, "rede ligada (ON)");
+            *wlock(&self.shared.rz_status) = "conectando…".into();
+        } else {
+            // Avisa o serviço e descarta os peers descobertos por ele.
+            let ident = rlock(&self.shared.ident).clone();
+            if let Ok(server) = self.cfg.rendezvous_server.trim().parse::<SocketAddr>() {
+                if !ident.is_empty() {
+                    let msg = RzReq::Leave {
+                        net: ident.network_id(),
+                        pk: self.cfg.public_key.clone(),
+                    };
+                    if let Ok(bytes) = serde_json::to_vec(&msg) {
+                        let _ = self.udp.send_to(&bytes, server);
+                    }
+                }
+            }
+            // Força novo `assign` no próximo ligar.
+            wlock(&self.shared.assigned_net).clear();
+            *wlock(&self.shared.rz_status) = "desligado".into();
+            log_line(&self.log, "rede desligada (OFF)");
+        }
+    }
+
+    /// Estado atual do botão ON/OFF.
+    pub fn is_online(&self) -> bool {
+        self.shared.online.load(Ordering::Relaxed)
+    }
+
+    /// Texto de estado do serviço de rendezvous (para a interface).
+    pub fn rendezvous_status(&self) -> String {
+        rlock(&self.shared.rz_status).clone()
+    }
+
+    /// Define a rede (nome + senha) e liga. Deriva novo `network_id`/PSK —
+    /// os peers existentes são recriados com a nova chave.
+    pub fn set_network(&self, name: &str, password: &str) {
+        let new = NetIdentity::new(name, password);
+        let changed = *rlock(&self.shared.ident) != new;
+        if changed {
+            // Recria as sessões dos peers com o novo PSK.
+            let snapshot: Vec<Arc<PeerState>> = rlock(&self.peers).values().cloned().collect();
+            for p in snapshot {
+                let tunn = match make_tunn(&self.cfg, &new, &p.public_key) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        log_line(&self.log, format!("peer '{}' ignorado: {e:#}", p.name));
+                        continue;
+                    }
+                };
+                *p.tunn.lock().unwrap_or_else(|e| e.into_inner()) = tunn;
+            }
+            *wlock(&self.shared.ident) = new;
+            // Rede nova = pedir IP virtual novo ao serviço.
+            wlock(&self.shared.assigned_net).clear();
+            log_line(&self.log, format!("rede definida: {name}"));
+        }
+        self.set_online(true);
+    }
+
+    /// IP virtual atual (pode ser ajustado pelo rendezvous).
+    pub fn virtual_ip(&self) -> Ipv4Addr {
+        *rlock(&self.shared.vip)
+    }
 }
 
 /// Decodifica chave base64 (32 bytes).
@@ -222,11 +339,21 @@ pub fn decode_key(s: &str) -> Result<[u8; 32]> {
 }
 
 /// Cria a sessão WireGuard para um par a partir da chave pública (base64).
-pub fn make_tunn(cfg: &NodeConfig, peer_pub_b64: &str) -> Result<Tunn> {
+///
+/// O PSK é derivado da identidade da rede (nome + senha) — nós de redes
+/// diferentes não completam o handshake mesmo que se descubram.
+pub fn make_tunn(cfg: &NodeConfig, ident: &NetIdentity, peer_pub_b64: &str) -> Result<Tunn> {
     let secret = cfg.static_secret()?;
     let peer_pub = PublicKey::from(decode_key(peer_pub_b64)?);
     let index = rand::random::<u32>();
-    Ok(Tunn::new(secret, peer_pub, None, KEEPALIVE, index, None))
+    Ok(Tunn::new(
+        secret,
+        peer_pub,
+        ident.psk(),
+        KEEPALIVE,
+        index,
+        None,
+    ))
 }
 
 /// Resultado copiado de uma operação sobre [`Tunn`] (evita conflito de empréstimos).
@@ -289,26 +416,43 @@ pub fn start(cfg: NodeConfig) -> Result<EngineHandle> {
     let log2 = log.clone();
     let stop = Arc::new(AtomicBool::new(false));
 
+    // Estado compartilhado (rede atual, IP virtual, botão ON/OFF).
+    let shared = Arc::new(EngineShared {
+        ident: RwLock::new(NetIdentity::new(
+            cfg.network_name.clone(),
+            cfg.network_password.clone(),
+        )),
+        vip: RwLock::new(cfg.virtual_ip),
+        online: AtomicBool::new(false),
+        assigned_net: RwLock::new(String::new()),
+        rz_status: RwLock::new("desligado".into()),
+    });
+
     // 4. Peers manuais do config.
     for mp in &cfg.manual_peers {
         match mp.endpoint.parse::<SocketAddr>() {
-            Ok(ep) => match make_tunn(&cfg, &mp.public_key) {
-                Ok(tunn) => {
-                    let state = Arc::new(PeerState::new(
-                        mp.name.clone(),
-                        mp.public_key.clone(),
-                        mp.virtual_ip,
-                        ep,
-                        tunn,
-                    ));
-                    wlock(&peers).insert(mp.virtual_ip, state);
-                    log_line(
-                        &log2,
-                        format!("peer manual: {} ({}) @ {ep}", mp.name, mp.virtual_ip),
-                    );
+            Ok(ep) => {
+                let ident = rlock(&shared.ident);
+                match make_tunn(&cfg, &ident, &mp.public_key) {
+                    Ok(tunn) => {
+                        drop(ident);
+                        let state = Arc::new(PeerState::new(
+                            mp.name.clone(),
+                            mp.public_key.clone(),
+                            mp.virtual_ip,
+                            ep,
+                            tunn,
+                            PeerSource::Manual,
+                        ));
+                        wlock(&peers).insert(mp.virtual_ip, state);
+                        log_line(
+                            &log2,
+                            format!("peer manual: {} ({}) @ {ep}", mp.name, mp.virtual_ip),
+                        );
+                    }
+                    Err(e) => log_line(&log2, format!("peer manual '{}' ignorado: {e:#}", mp.name)),
                 }
-                Err(e) => log_line(&log2, format!("peer manual '{}' ignorado: {e:#}", mp.name)),
-            },
+            }
             Err(_) => log_line(
                 &log2,
                 format!(
@@ -328,26 +472,49 @@ pub fn start(cfg: NodeConfig) -> Result<EngineHandle> {
         tun_name: tun_name.clone(),
     };
 
-    // 5. Threads (todas as clonagens antes dos moves).
+    // 5. Canal das respostas JSON do rendezvous (encaminhadas pela thread
+    //    udp → tun, que distingue JSON pelo primeiro byte `'{'` — pacotes
+    //    WireGuard sempre começam com 1..=4).
+    let (rz_tx, rz_rx) = mpsc::channel::<RzResp>();
+
+    // 6. Threads (todas as clonagens antes dos moves).
     let cfg_d = cfg.clone();
+    let cfg_r = cfg.clone();
     let device2 = device.clone();
     let udp_a = udp.clone();
     let udp_b = udp.clone();
+    let udp_c = udp.clone();
+    let udp_u = udp.clone();
     let (peers_d, log_d, stop_d) = (peers.clone(), log.clone(), stop.clone());
     let (peers_t, log_t, stop_t) = (peers.clone(), log.clone(), stop.clone());
     let (peers_u, log_u, stop_u) = (peers.clone(), log.clone(), stop.clone());
     let (peers_r, log_r, stop_r) = (peers.clone(), log.clone(), stop.clone());
+    let (peers_z, log_z, stop_z) = (peers.clone(), log.clone(), stop.clone());
+    let (shared_d, shared_t, shared_u, shared_r, shared_z) = (
+        shared.clone(),
+        shared.clone(),
+        shared.clone(),
+        shared.clone(),
+        shared.clone(),
+    );
 
     spawn("kadoma-discovery", move || {
-        discovery::run(cfg_d, peers_d, disc, log_d, stop_d)
+        discovery::run(cfg_d, shared_d, peers_d, disc, log_d, stop_d)
     });
     spawn("kadoma-tun2udp", move || {
-        tun_to_udp(device, udp_a, peers_t, log_t, stop_t)
+        tun_to_udp(device, udp_a, peers_t, shared_t, log_t, stop_t)
     });
     spawn("kadoma-udp2tun", move || {
-        udp_to_tun(device2, udp, peers_u, log_u, stop_u)
+        udp_to_tun(device2, udp_u, peers_u, shared_u, log_u, stop_u, rz_tx)
     });
-    spawn("kadoma-timers", move || timer_loop(udp_b, peers_r, log_r, stop_r));
+    spawn("kadoma-timers", move || {
+        timer_loop(udp_b, peers_r, shared_r, log_r, stop_r)
+    });
+    spawn("kadoma-rendezvous", move || {
+        rendezvous::run(
+            cfg_r, shared_z, udp_c, rz_rx, peers_z, log_z, stop_z, tun_name,
+        )
+    });
 
     Ok(EngineHandle {
         info,
@@ -355,6 +522,8 @@ pub fn start(cfg: NodeConfig) -> Result<EngineHandle> {
         log,
         started: Instant::now(),
         cfg,
+        shared,
+        udp,
         stop,
     })
 }
@@ -366,10 +535,15 @@ fn spawn(name: &str, body: impl FnOnce() + Send + 'static) {
 }
 
 /// TUN → UDP: pacotes IP saem do adaptador, são encapsulados e enviados.
+///
+/// Com a rede desligada (`shared.online == false`) os pacotes são lidos e
+/// descartados — o `recv` do adaptador precisa continuar sendo servido, senão
+/// a fila do Wintun enche (não há como pausá-lo pela API pública da crate `tun`).
 fn tun_to_udp(
     device: Arc<Device>,
     udp: Arc<UdpSocket>,
     peers: PeersMap,
+    shared: Arc<EngineShared>,
     log: LogSink,
     stop: Arc<AtomicBool>,
 ) {
@@ -387,6 +561,9 @@ fn tun_to_udp(
         };
         if n == 0 {
             continue;
+        }
+        if !shared.online.load(Ordering::Relaxed) {
+            continue; // rede desligada: descarta
         }
         let pkt = &buf[..n];
         let Some(IpAddr::V4(dst)) = Tunn::dst_address(pkt) else {
@@ -431,8 +608,10 @@ fn udp_to_tun(
     device: Arc<Device>,
     udp: Arc<UdpSocket>,
     peers: PeersMap,
+    shared: Arc<EngineShared>,
     log: LogSink,
     stop: Arc<AtomicBool>,
+    rz_tx: mpsc::Sender<RzResp>,
 ) {
     let mut buf = vec![0u8; 65535];
     while !stop.load(Ordering::Relaxed) {
@@ -446,6 +625,23 @@ fn udp_to_tun(
         };
         if n == 0 {
             continue;
+        }
+
+        // Resposta JSON do serviço de rendezvous (o datagrama do serviço é
+        // JSON; pacotes WireGuard sempre começam com 1..=4). É processada
+        // mesmo com a rede desligada (ex.: resposta ao `leave`).
+        if buf[0] == b'{' {
+            match serde_json::from_slice::<RzResp>(&buf[..n]) {
+                Ok(resp) => {
+                    let _ = rz_tx.send(resp);
+                }
+                Err(e) => tracing::debug!("rendezvous: resposta invalida: {e}"),
+            }
+            continue;
+        }
+
+        if !shared.online.load(Ordering::Relaxed) {
+            continue; // rede desligada: não responde handshake nem escreve no TUN
         }
 
         // Candidatos: endpoint exato primeiro; senão, todos os peers conhecidos
@@ -507,14 +703,27 @@ fn udp_to_tun(
 }
 
 /// Timers: dispara handshake quando necessário, keepalive e log de status.
-fn timer_loop(udp: Arc<UdpSocket>, peers: PeersMap, log: LogSink, stop: Arc<AtomicBool>) {
+///
+/// Com a rede desligada o loop continua vivo, mas não inicia handshakes nem
+/// envia keepalives (apenas mantém o relógio).
+fn timer_loop(
+    udp: Arc<UdpSocket>,
+    peers: PeersMap,
+    shared: Arc<EngineShared>,
+    log: LogSink,
+    stop: Arc<AtomicBool>,
+) {
     let mut tick: u64 = 0;
     while !stop.load(Ordering::Relaxed) {
         thread::sleep(Duration::from_secs(1));
         tick += 1;
 
+        let online = shared.online.load(Ordering::Relaxed);
         let snapshot: Vec<Arc<PeerState>> = rlock(&peers).values().cloned().collect();
         for peer in &snapshot {
+            if !online {
+                break;
+            }
             let endpoint = *peer.endpoint.read().unwrap();
             let mut out = vec![0u8; 2048];
             let step = {

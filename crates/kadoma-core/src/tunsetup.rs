@@ -83,6 +83,31 @@ fn set_windows_address(name: &str, ip: Ipv4Addr) -> Result<()> {
 
 use std::net::IpAddr;
 
+/// Reconfigura o IPv4 de um adaptador já existente (Windows: `netsh`;
+/// Unix: `ifconfig`). Usado quando o serviço de rendezvous atribui um IP
+/// virtual diferente do configurado.
+#[cfg(windows)]
+pub fn set_address(name: &str, ip: Ipv4Addr) -> Result<()> {
+    set_windows_address(name, ip)
+}
+
+/// Reconfigura o IPv4 de um adaptador já existente (macOS/Linux).
+#[cfg(unix)]
+pub fn set_address(name: &str, ip: Ipv4Addr) -> Result<()> {
+    let s = ip.to_string();
+    let out = Command::new("ifconfig")
+        .args([name, "inet", &s, &s, "netmask", "255.255.255.0", "up"])
+        .output()
+        .context("falha ao executar ifconfig")?;
+    if !out.status.success() {
+        bail!(
+            "ifconfig falhou em {name}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
 /// macOS (experimental): tenta `utun3..utun19` e configura com `ifconfig`.
 #[cfg(target_os = "macos")]
 pub fn create(cfg: &NodeConfig) -> Result<(Device, String)> {

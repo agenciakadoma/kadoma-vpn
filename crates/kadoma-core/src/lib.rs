@@ -12,6 +12,8 @@
 //!
 //! - [`config`] — chaves X25519, IP virtual e persistência (TOML).
 //! - [`discovery`] — descoberta de peers por broadcast UDP na rede local.
+//! - [`rendezvous`] — cliente do serviço central (nome/senha da rede, IP
+//!   virtual atribuído e encontro entre nós em redes diferentes).
 //! - [`engine`] — threads do túnel (TUN↔UDP) e ciclo de vida dos peers.
 //! - [`tunsetup`] — criação/configuração do adaptador virtual por plataforma.
 //!
@@ -27,6 +29,7 @@
 pub mod config;
 pub mod discovery;
 pub mod engine;
+pub mod rendezvous;
 pub mod tunsetup;
 
 pub use config::NodeConfig;
