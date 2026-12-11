@@ -1,9 +1,11 @@
 # KADOMA VPN
 
-VPN em **rede virtual** estilo LAN, **peer-to-peer**, sem servidor central — para
+VPN em **rede virtual** estilo LAN, **peer-to-peer**, para
 Windows e macOS (Linux também funciona). Dois (ou mais) computadores passam a
 se enxergar como estivessem na mesma rede: ping, IPv4 e qualquer tráfego TCP/UDP
-entre eles, todo o tráfego criptografado.
+entre eles, todo o tráfego criptografado — o dado vai direto entre os nós,
+sem passar por servidor central (só a coordenação usa um serviço leve de
+rendezvous).
 
 > **Estado atual:** rede virtual com ping/IPv4 entre nós, com **nome + senha de
 > rede** (estilo Radmin), descoberta automática na LAN e **servidor de
